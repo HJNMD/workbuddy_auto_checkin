@@ -1,23 +1,26 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""wb_auto.py —— 云端 runner 执行的每日自动化：签到 + 派猫猫旅行，结果推飞书。
+"""wb_auto.py —— 云端 runner 执行的每日自动化：签到 + 派猫猫旅行，结果发邮件（兼容飞书）。
 
 设计要点：
   1. 一次运行把签到与派猫都做掉；
   2. 先领已到家的旅行积分，再判断能否派新一趟；今日名额已用则不派；
   3. 签到与猫猫状态分开汇报；
   4. 猫猫失败不污染签到结论 —— 签到成功即整体成功。
+  5. 通知渠道与业务解耦：邮件为主，飞书可选，任一推送失败不影响签到结论。
 
-凭证来自 GitHub Secret（由本机 refresh_token.py 注入），只读环境变量，不落盘、不打日志。
+凭证来自 GitHub Secret（由本机 refresh_token.py / 手动注入），只读环境变量，不落盘、不打日志。
 """
 
 import json
 import os
+import smtplib
 import ssl
 import sys
 import time
 import urllib.error
 import urllib.request
+from email.message import EmailMessage
 
 DEFAULT_ENDPOINT = "https://copilot.tencent.com"
 REQUEST_TIMEOUT = 20
@@ -88,20 +91,15 @@ def request(url, headers, method="GET", payload=None, retry=True):
                 body = json.loads(raw)
             except ValueError:
                 body = {"raw": raw[:300]}
-            # 偶发 3xx（快速轮询时网关会短暂跳转）不是业务结论，退避后重试
             if 300 <= e.code < 400 and attempt < MAX_RETRY:
-                log("  · 收到 %d 跳转，%.1fs 后重试（%d/%d）"
-                    % (e.code, 2.0 * attempt, attempt, MAX_RETRY))
-                import time
+                log("  · 收到 %d 跳转，%.1fs 后重试（%d/%d）" % (e.code, 2.0 * attempt, attempt, MAX_RETRY))
                 time.sleep(2.0 * attempt)
                 continue
             return e.code, body
         except Exception as e:
-            # 只对网络抖动与 5xx 重试；写操作靠接口幂等，最多重试一次
             if not retry or attempt >= MAX_RETRY:
                 return CODE_NO_NETWORK, {"error": "%s: %s" % (type(e).__name__, e)}
             log("  · 请求异常，%.1fs 后重试（%d/%d）" % (2.0, attempt, MAX_RETRY))
-            import time
             time.sleep(2.0)
 
 
@@ -234,7 +232,6 @@ def run_buddy(headers, endpoint):
         daily_limit = bool(dig(unwrap(sbody), "daily_limit_reached"))
         travel_body = unwrap(sbody)
 
-        # 1) 已到家 → 先领积分
         if travel == "arrived":
             ccode, cbody = post(base + "/buddy/travel/claim", headers,
                                 {"record_id": dig(travel_body, "record_id")})
@@ -252,7 +249,6 @@ def run_buddy(headers, endpoint):
             notes.append("旅行中（%s%s）" % (loc, _fmt_eta(dig(travel_body, "arrive_at"),
                                                           dig(travel_body, "server_now"))))
 
-        # 2) 判断能否派新一趟
         if travel == "traveling":
             return {"result": "IN_TRIP", "notes": notes,
                     "report": "；".join(notes) if notes else "猫猫在旅行中，无需派出"}
@@ -277,14 +273,12 @@ def run_buddy(headers, endpoint):
                 notes.append("已派猫猫去%s%s" % (name, "（约 %s 小时后回）" % dur if dur else ""))
                 return {"result": "DEPARTED", "notes": notes, "report": "；".join(notes)}
             msg = dig(unwrap(dbody), "msg") or dig(dbody, "msg") or ""
-            # 名额已用完属于正常幂等结果，不算失败
             if "limit" in str(msg).lower() or dcode == 429:
                 notes.append("今日旅行名额已用完，不再派出")
                 return {"result": "LIMIT_REACHED", "notes": notes, "report": "；".join(notes)}
             return {"result": "ERROR",
                     "report": "派出失败：%s（HTTP %s）" % (msg or "未知", dcode), "notes": notes}
 
-        # 兜底：state 不是已知取值。原样汇报、不做写操作，避免误派或误领。
         return {"result": "UNKNOWN_STATE",
                 "report": "；".join(notes) if notes else "未识别的旅行状态：%s" % raw_state,
                 "notes": notes}
@@ -357,18 +351,95 @@ def push_feishu(webhook, title, checkin_line, buddy_line, overall_ok):
             return False, "重试 %d 次后仍异常：%s: %s" % (MAX_RETRY, type(e).__name__, e)
 
 
+# ---------------------------------------------------------------- 邮件
+
+def push_email(smtp_user, smtp_pass, mail_from, mail_to, title, checkin_line, buddy_line, overall_ok,
+               smtp_host="smtp.qq.com", smtp_port=465, use_ssl=True):
+    """通过 SMTP 发结果邮件。返回 (ok, reason)。
+
+    - 登录凭据与收件人全部来自 Secret，不写日志、不落盘；
+    - 认证失败（授权码/账号错）不重试，重试无用；网络/5xx 才退避重试；
+    - 发信异常被 main 捕获隔离，不影响签到结论。
+    """
+    subject = "Buddy 加油站 · %s · %s" % ("成功" if overall_ok else "部分失败", title)
+    body = "\n".join([
+        "%s" % title,
+        "",
+        "签到：%s" % checkin_line,
+        "猫猫旅行：%s" % buddy_line,
+        "",
+        "整体：%s" % ("成功（签到已达成）" if overall_ok else "失败（签到未达成）"),
+        "",
+        "— 由 GitHub Actions 每日自动发送，猫猫失败不影响签到结论",
+    ])
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = mail_from or smtp_user
+    msg["To"] = mail_to
+    msg.set_content(body, charset="utf-8")
+
+    port = as_int(smtp_port, 465)
+    attempt = 0
+    while True:
+        attempt += 1
+        server = None
+        try:
+            if use_ssl:
+                server = smtplib.SMTP_SSL(smtp_host, port, timeout=20,
+                                          context=ssl.create_default_context())
+            else:
+                server = smtplib.SMTP(smtp_host, port, timeout=20)
+                server.ehlo()
+                server.starttls(context=ssl.create_default_context())
+                server.ehlo()
+            server.login(smtp_user, smtp_pass)
+            server.send_message(msg)
+            log("  [邮件] 已发送至 %s" % masked(mail_to))
+            return True, ""
+        except smtplib.SMTPAuthenticationError:
+            return False, ("SMTP 认证失败：检查 MAIL_USER / MAIL_PASS。QQ/163 邮箱需用授权码"
+                           "而非登录密码，且要在邮箱设置里开启 SMTP 服务")
+        except smtplib.SMTPException as e:
+            if attempt < MAX_RETRY:
+                log("  [邮件] SMTP 异常，退避后重试（%d/%d）：%s" % (attempt, MAX_RETRY, type(e).__name__))
+                time.sleep(2.0 * attempt)
+                continue
+            return False, "重试 %d 次后仍失败：%s: %s" % (MAX_RETRY, type(e).__name__, e)
+        except Exception as e:
+            if attempt < MAX_RETRY:
+                log("  [邮件] 发送异常，退避后重试（%d/%d）：%s: %s"
+                    % (attempt, MAX_RETRY, type(e).__name__, e))
+                time.sleep(2.0 * attempt)
+                continue
+            return False, "重试 %d 次后仍异常：%s: %s" % (MAX_RETRY, type(e).__name__, e)
+        finally:
+            if server is not None:
+                try:
+                    server.quit()
+                except Exception:
+                    pass
+
+
 # ---------------------------------------------------------------- 主流程
 
 def main():
     token = os.environ.get("WB_ACCESS_TOKEN")
-    webhook = os.environ.get("FEISHU_WEBHOOK")
     endpoint = os.environ.get("WB_ENDPOINT") or DEFAULT_ENDPOINT
+    webhook = os.environ.get("FEISHU_WEBHOOK")
+    mail_user = os.environ.get("MAIL_USER")
+    mail_pass = os.environ.get("MAIL_PASS")
+    mail_to = os.environ.get("MAIL_TO") or mail_user
+    mail_from = os.environ.get("MAIL_FROM") or mail_user
+    smtp_host = os.environ.get("SMTP_HOST") or "smtp.qq.com"
+    smtp_port = os.environ.get("SMTP_PORT") or "465"
+    smtp_ssl = (os.environ.get("SMTP_SSL") or "1") != "0"
+    mail_ready = bool(mail_user and mail_pass and mail_to)
 
     if not token:
         log("缺少环境变量 WB_ACCESS_TOKEN（请在本机运行 refresh_token.py 注入 GitHub Secret）")
         return 2
-    if not webhook:
-        log("缺少环境变量 FEISHU_WEBHOOK")
+    if not mail_ready and not webhook:
+        log("未配置通知：需要 MAIL_USER / MAIL_PASS（可选 MAIL_TO），或 FEISHU_WEBHOOK")
 
     headers = {
         "Accept": "application/json",
@@ -381,7 +452,6 @@ def main():
     checkin_ok, checkin = run_checkin(headers, endpoint)
     log("  结论：%s" % checkin["report"])
 
-    # 猫猫独立 try：任何异常都不影响签到结论
     log("=== 2/2 猫猫旅行 ===")
     try:
         buddy = run_buddy(headers, endpoint)
@@ -389,35 +459,54 @@ def main():
         buddy = {"result": "ERROR", "report": "猫猫模块异常（%s: %s）" % (type(e).__name__, e)}
     log("  结论：%s" % buddy.get("report", ""))
 
-    # 整体成败只看签到：签到成功即成功
     overall_ok = checkin_ok
     checkin_line = ("✅ " if checkin_ok else "❌ ") + checkin["report"]
     buddy_line = ("🐱 " + buddy.get("report", "")) if buddy.get("report") else "🐱 无结论"
 
-    # 推送状态与业务结论分开呈现：失败原因可诊断，但不污染签到结论
-    push_ok, push_reason = None, "未配置（缺少 FEISHU_WEBHOOK，本次不推送）"
+    pushes = []
+
+    if mail_ready:
+        try:
+            ok, why = push_email(mail_user, mail_pass, mail_from, mail_to,
+                                 "每日自动化", checkin_line, buddy_line, overall_ok,
+                                 smtp_host, smtp_port, smtp_ssl)
+            pushes.append(("邮件", ok, why))
+        except Exception as e:
+            pushes.append(("邮件", False, "发信模块异常（%s: %s）" % (type(e).__name__, e)))
+    else:
+        pushes.append(("邮件", None, "未配置 MAIL_USER / MAIL_PASS，本次不发信"))
+
     if webhook:
-        push_ok, push_reason = push_feishu(webhook, "每日自动化", checkin_line, buddy_line, overall_ok)
+        try:
+            ok, why = push_feishu(webhook, "每日自动化", checkin_line, buddy_line, overall_ok)
+            pushes.append(("飞书", ok, why))
+        except Exception as e:
+            pushes.append(("飞书", False, "推送模块异常（%s: %s）" % (type(e).__name__, e)))
+
+    def push_text(ok, reason):
+        if ok is True:
+            return "✅ 已发送"
+        if ok is None:
+            return "— %s" % reason
+        return "❌ 失败：%s" % reason
 
     result = {
         "checkin": {"ok": checkin_ok, **checkin},
         "buddy": {k: v for k, v in buddy.items() if k != "notes"},
-        "push": {"ok": push_ok, "reason": push_reason},
+        "pushes": [{"channel": c, "ok": o, "reason": r} for c, o, r in pushes],
         "overall_ok": overall_ok,
     }
     print("RESULT_JSON " + json.dumps(result, ensure_ascii=False))
 
-    # 结果文件只含结论文案，不含 token，供 Actions 写入 step summary
     result_file = os.environ.get("WB_RESULT_FILE")
     if result_file:
         try:
-            push_line = ("✅ 已推送到飞书" if push_ok
-                         else "❌ 推送失败：%s" % push_reason)
             with open(result_file, "w", encoding="utf-8") as f:
                 f.write("| 项目 | 结论 |\n| --- | --- |\n")
                 f.write("| 签到 | %s |\n" % checkin_line)
                 f.write("| 猫猫旅行 | %s |\n" % buddy_line)
-                f.write("| 飞书推送 | %s |\n" % push_line)
+                for channel, ok, reason in pushes:
+                    f.write("| %s通知 | %s |\n" % (channel, push_text(ok, reason)))
                 f.write("| 整体 | %s |\n" % ("成功（签到已达成）" if overall_ok else "失败（签到未达成）"))
         except OSError as e:
             log("结果文件写入失败：%s" % e)
